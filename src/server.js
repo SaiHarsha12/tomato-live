@@ -43,6 +43,7 @@ async function start() {
     rateLimitConfig: {
       windowMs: env.RATE_LIMIT_WINDOW_MS,
       max: env.RATE_LIMIT_MAX,
+      ipMax: env.RATE_LIMIT_IP_MAX,
     },
     llmConfig: {
       apiKey: env.LLM_API_KEY,

@@ -198,6 +198,8 @@ test('real Postgres + Redis dispatch race integration suite', async (t) => {
     const overCap = await pool.query('SELECT id FROM riders WHERE load < 0 OR load > capacity');
     assert.equal(overCap.rowCount, 0);
   } finally {
+    await resetDb(pool).catch(() => {});
+    await redis.del('riders:geo', 'riders:last_seen').catch(() => {});
     await Promise.allSettled([redis.quit(), pool.end()]);
   }
 });

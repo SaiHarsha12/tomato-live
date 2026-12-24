@@ -81,8 +81,10 @@ function createApp({
     '/api',
     createRateLimiter({
       redis,
+      jwtSecret,
       windowMs: rateLimitConfig.windowMs,
       max: rateLimitConfig.max,
+      ipMax: rateLimitConfig.ipMax,
       keyPrefix: rateLimitConfig.keyPrefix,
     }),
   );

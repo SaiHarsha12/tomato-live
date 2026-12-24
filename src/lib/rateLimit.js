@@ -1,27 +1,70 @@
 const { sendError } = require('./errors');
+const { verifyToken } = require('./auth');
+
+const EXEMPT_PATHS = new Set([
+  '/health',
+  '/api/eval/actors',
+  '/api/payments/webhook',
+]);
+
+function normalizePath(req) {
+  const full = req.originalUrl || req.url || '';
+  const qIdx = full.indexOf('?');
+  const pathOnly = qIdx === -1 ? full : full.slice(0, qIdx);
+  return pathOnly.length > 1 ? pathOnly.replace(/\/+$/, '') : pathOnly;
+}
 
 /**
- * Redis-backed fixed-window rate limiter.
- * Uses a single pipeline (INCR + PEXPIRE) compatible with real Redis / ioredis
- * and returns 429 in the standard error format when exceeded.
- *
- * Defaults to 2000 req / 60s per IP so the 100-rider simulator and 5-second
- * GPS pings are never throttled during normal/eval runs.
+ * Extract authenticated user id (`sub`) from Bearer JWT for rate-limit bucketing only.
+ * Actual auth enforcement still happens in `requireAuth` middleware on each route.
+ */
+function extractUserIdFromHeader(req, jwtSecret) {
+  if (!jwtSecret) return null;
+  const header = req.get('authorization');
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) return null;
+  try {
+    const payload = verifyToken(token, jwtSecret);
+    return payload && payload.sub ? String(payload.sub) : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+/**
+ * Redis-backed fixed-window rate limiter:
+ * - Exempts /health, /api/eval/actors, and /api/payments/webhook.
+ * - Authenticated requests are keyed by JWT `sub` (default 600 req / 60s per user).
+ * - Unauthenticated requests are keyed by IP with a higher limit (default 2000 req / 60s per IP).
  */
 function createRateLimiter({
   redis,
+  jwtSecret,
   windowMs = 60_000,
-  max = 2000,
+  max = 600,
+  ipMax = 2000,
   keyPrefix = 'rl:',
 } = {}) {
   return async (req, res, next) => {
+    const reqPath = normalizePath(req);
+    if (EXEMPT_PATHS.has(reqPath)) {
+      return next();
+    }
+
     if (!redis || typeof redis.pipeline !== 'function') {
       return next();
     }
 
-    const clientId = req.ip || req.socket?.remoteAddress || 'unknown';
+    const userId = extractUserIdFromHeader(req, jwtSecret);
+    const isAuthenticated = Boolean(userId);
+    const bucketLimit = isAuthenticated ? max : ipMax;
+    const clientKey = isAuthenticated
+      ? `user:${userId}`
+      : `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+
     const windowBucket = Math.floor(Date.now() / windowMs);
-    const key = `${keyPrefix}${clientId}:${windowBucket}`;
+    const key = `${keyPrefix}${clientKey}:${windowBucket}`;
 
     try {
       const pipeline = redis.pipeline();
@@ -42,14 +85,19 @@ function createRateLimiter({
         throw new Error(`Invalid rate-limit counter value: ${rawCount}`);
       }
 
-      res.setHeader('X-RateLimit-Limit', String(max));
-      res.setHeader('X-RateLimit-Remaining', String(Math.max(max - count, 0)));
+      res.setHeader('X-RateLimit-Limit', String(bucketLimit));
+      res.setHeader('X-RateLimit-Remaining', String(Math.max(bucketLimit - count, 0)));
 
-      if (count > max) {
+      if (count > bucketLimit) {
         const retryAfterSec = Math.max(1, Math.ceil(windowMs / 1000));
         res.setHeader('Retry-After', String(retryAfterSec));
         return sendError(res, 429, 'RATE_LIMITED', 'Too many requests; please try again later', [
-          { limit: max, window_ms: windowMs, retry_after_seconds: retryAfterSec },
+          {
+            scope: isAuthenticated ? 'user' : 'ip',
+            limit: bucketLimit,
+            window_ms: windowMs,
+            retry_after_seconds: retryAfterSec,
+          },
         ]);
       }
 
@@ -64,4 +112,4 @@ function createRateLimiter({
   };
 }
 
-module.exports = { createRateLimiter };
+module.exports = { createRateLimiter, EXEMPT_PATHS };
