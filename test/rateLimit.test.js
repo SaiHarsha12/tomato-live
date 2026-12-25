@@ -8,33 +8,30 @@ const JWT_SECRET = 'test-secret-that-is-at-least-32-chars-long';
 
 function makeCounterRedis() {
   const counts = new Map();
+  let incrCalls = 0;
+  let pexpireCalls = 0;
+
   return {
-    pipeline() {
-      const ops = [];
-      let lastVal = 0;
-      const pipe = {
-        incr(key) {
-          ops.push(() => {
-            lastVal = (counts.get(key) || 0) + 1;
-            counts.set(key, lastVal);
-            return [null, lastVal];
-          });
-          return pipe;
-        },
-        pexpire() {
-          ops.push(() => [null, 1]);
-          return pipe;
-        },
-        async exec() {
-          return ops.map((fn) => fn());
-        },
-      };
-      return pipe;
+    get incrCalls() {
+      return incrCalls;
+    },
+    get pexpireCalls() {
+      return pexpireCalls;
+    },
+    async incr(key) {
+      incrCalls += 1;
+      const next = (counts.get(key) || 0) + 1;
+      counts.set(key, next);
+      return next;
+    },
+    async pexpire() {
+      pexpireCalls += 1;
+      return 1;
     },
   };
 }
 
-test('authenticated requests are keyed by JWT sub; separate users have independent buckets', async () => {
+test('authenticated requests are keyed by JWT sub, PEXPIRE runs only on first hit, and users are isolated', async () => {
   const redis = makeCounterRedis();
   const app = createApp({
     redis,
@@ -68,6 +65,10 @@ test('authenticated requests are keyed by JWT sub; separate users have independe
     .get('/api/does-not-exist')
     .set('Authorization', `Bearer ${userBToken}`);
   assert.equal(okB.status, 404);
+
+  // 4 total INCR calls across 2 users, but only 2 PEXPIRE calls (1 per bucket)
+  assert.equal(redis.incrCalls, 4);
+  assert.equal(redis.pexpireCalls, 2);
 });
 
 test('unauthenticated requests use the higher IP bucket and exempt paths bypass rate limiting', async () => {
@@ -94,12 +95,8 @@ test('unauthenticated requests use the higher IP bucket and exempt paths bypass 
 
 test('rate limiter fails open when Redis throws an error', async () => {
   const brokenRedis = {
-    pipeline() {
-      return {
-        incr() { return this; },
-        pexpire() { return this; },
-        async exec() { throw new Error('redis down'); },
-      };
+    async incr() {
+      throw new Error('redis down');
     },
   };
 

@@ -37,6 +37,9 @@ function extractUserIdFromHeader(req, jwtSecret) {
  * - Exempts /health, /api/eval/actors, and /api/payments/webhook.
  * - Authenticated requests are keyed by JWT `sub` (default 600 req / 60s per user).
  * - Unauthenticated requests are keyed by IP with a higher limit (default 2000 req / 60s per IP).
+ *
+ * Uses a single INCR per request in steady state, and only sends PEXPIRE when count === 1
+ * (halving Redis ops/sec compared to calling INCR + PEXPIRE on every request).
  */
 function createRateLimiter({
   redis,
@@ -52,7 +55,7 @@ function createRateLimiter({
       return next();
     }
 
-    if (!redis || typeof redis.pipeline !== 'function') {
+    if (!redis || typeof redis.incr !== 'function') {
       return next();
     }
 
@@ -67,22 +70,14 @@ function createRateLimiter({
     const key = `${keyPrefix}${clientKey}:${windowBucket}`;
 
     try {
-      const pipeline = redis.pipeline();
-      pipeline.incr(key);
-      pipeline.pexpire(key, windowMs);
-      const results = await pipeline.exec();
-
-      if (!Array.isArray(results) || !results[0]) {
-        throw new Error('Unexpected Redis pipeline response');
-      }
-      const [incrErr, rawCount] = results[0];
-      if (incrErr) {
-        throw incrErr;
-      }
-
-      const count = Number(rawCount);
+      const count = Number(await redis.incr(key));
       if (!Number.isFinite(count)) {
-        throw new Error(`Invalid rate-limit counter value: ${rawCount}`);
+        throw new Error(`Invalid rate-limit counter value: ${count}`);
+      }
+
+      // Only set expiry on the first hit in this window bucket to save 1 Redis op per request.
+      if (count === 1 && typeof redis.pexpire === 'function') {
+        await redis.pexpire(key, windowMs);
       }
 
       res.setHeader('X-RateLimit-Limit', String(bucketLimit));

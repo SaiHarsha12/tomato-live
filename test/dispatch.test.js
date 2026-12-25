@@ -288,14 +288,18 @@ function makeLockingPool() {
 }
 
 function makeSimpleGeoRedis(riders, nowFn) {
+  const countsRequested = [];
   return {
-    async geosearch(key) {
+    countsRequested,
+    async geosearch(key, _fromLonLat, _lng, _lat, _byRadius, _radiusKm, _unit, _withDist, _asc, countKeyword, countVal) {
       if (key !== RIDERS_GEO_KEY) return [];
-      return riders.map((r, i) => [r.id, (0.5 + i * 0.2).toFixed(2)]);
+      const limit = countKeyword === 'COUNT' ? Number(countVal) : riders.length;
+      countsRequested.push(limit);
+      return riders.slice(0, limit).map((r, i) => [r.id, (0.5 + i * 0.05).toFixed(2)]);
     },
-    async zmscore(key) {
+    async zmscore(key, ...members) {
       if (key !== RIDERS_LAST_SEEN_KEY) return [];
-      return riders.map(() => String(nowFn()));
+      return members.map(() => String(nowFn()));
     },
   };
 }
@@ -437,4 +441,39 @@ test('GET /api/riders/:id/offers, double accept, accept racing expiry, late acce
   assert.equal(cancelRes.status, 200);
   assert.ok([200, 409].includes(acceptRes.status));
   assert.equal(state.orders.get(order4Id).status, 'CANCELLED');
+});
+
+test('dispatchOrder widens past COUNT 20 when 25 nearer riders are at capacity', async () => {
+  const { state, pool, dispatchQueue } = makeLockingPool();
+  const restId = crypto.randomUUID();
+  const orderId = crypto.randomUUID();
+  state.restaurants.set(restId, { id: restId, owner_id: crypto.randomUUID(), lat: 12.97, lng: 77.59 });
+  state.orders.set(orderId, {
+    id: orderId,
+    restaurant_id: restId,
+    customer_id: crypto.randomUUID(),
+    status: 'READY',
+    rider_id: null,
+    payment_status: 'paid',
+  });
+
+  // 25 nearer riders all at full capacity (load = 2, capacity = 2)
+  const fullRiders = Array.from({ length: 25 }, () => {
+    const r = { id: crypto.randomUUID(), user_id: crypto.randomUUID(), load: 2, capacity: 2 };
+    state.riders.set(r.id, r);
+    return r;
+  });
+
+  // 1 free rider farther away (index 25, beyond COUNT 20)
+  const freeRider = { id: crypto.randomUUID(), user_id: crypto.randomUUID(), load: 0, capacity: 2 };
+  state.riders.set(freeRider.id, freeRider);
+
+  const redis = makeSimpleGeoRedis([...fullRiders, freeRider], () => state.nowMs);
+  const res = await dispatchOrder({ pool, redis, dispatchQueue, orderId, now: () => state.nowMs });
+
+  assert.equal(res.status, 'offered');
+  assert.equal(res.offer.rider_id, freeRider.id);
+  assert.equal(freeRider.load, 1);
+  // Confirm it tried COUNT 20 first, then widened to COUNT 100
+  assert.deepEqual(redis.countsRequested, [20, 100]);
 });

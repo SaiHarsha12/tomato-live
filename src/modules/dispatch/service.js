@@ -1,8 +1,11 @@
-const { findOnlineRidersNear } = require('../riders/location');
+const { findOnlineRidersPage } = require('../riders/location');
 
 const DEFAULT_DISPATCH_RADIUS_KM = 5;
 const DEFAULT_OFFER_TTL_SECONDS = 30;
 const DEFAULT_RETRY_DELAY_MS = 5_000;
+// Start small to minimize Redis payload on the common case, then widen only if
+// all nearer riders are full, offline, or already offered this order.
+const CANDIDATE_LIMIT_TIERS = Object.freeze([20, 100, 500]);
 
 /**
  * Attempt to dispatch a single READY order with no rider.
@@ -35,102 +38,120 @@ async function dispatchOrder({
     return { status: 'skipped', reason: 'order_not_dispatchable' };
   }
 
-  const candidates = await findOnlineRidersNear({
-    redis,
-    lat: pre.rest_lat,
-    lng: pre.rest_lng,
-    radiusKm,
-    now,
-  });
-
-  const client = await pool.connect();
   let createdOffer = null;
   let shouldRetry = false;
-  try {
-    await client.query('BEGIN');
+  let lastCheckedRiderIds = new Set();
 
-    // 1. Lock the orders row first (global lock order).
-    const orderRes = await client.query(
-      `SELECT id, status, rider_id
-       FROM orders
-       WHERE id = $1
-       FOR UPDATE`,
-      [orderId],
-    );
-    const order = orderRes.rows[0];
-    if (!order || order.status !== 'READY' || order.rider_id !== null) {
-      await client.query('ROLLBACK');
-      return { status: 'skipped', reason: 'order_not_dispatchable' };
-    }
+  for (const limit of CANDIDATE_LIMIT_TIERS) {
+    // Query Redis outside the Postgres row lock so we never hold locks during network I/O.
+    const { riders: candidates, rawCount } = await findOnlineRidersPage({
+      redis,
+      lat: pre.rest_lat,
+      lng: pre.rest_lng,
+      radiusKm,
+      maxCandidates: limit,
+      now,
+    });
 
-    // Check if there is already a live pending offer (partial unique index also guards this).
-    const pendingRes = await client.query(
-      `SELECT id, expires_at
-       FROM offers
-       WHERE order_id = $1 AND status = 'pending'`,
-      [orderId],
-    );
-    if (pendingRes.rowCount > 0) {
-      await client.query('ROLLBACK');
-      return { status: 'skipped', reason: 'pending_offer_exists', offerId: pendingRes.rows[0].id };
-    }
+    const newCandidates = candidates.filter((c) => !lastCheckedRiderIds.has(c.riderId));
+    for (const c of candidates) lastCheckedRiderIds.add(c.riderId);
 
-    // Skip riders who have already been offered this order.
-    const priorRes = await client.query(
-      'SELECT rider_id FROM offers WHERE order_id = $1',
-      [orderId],
-    );
-    const alreadyOffered = new Set(priorRes.rows.map((row) => row.rider_id));
-    const eligible = candidates.filter((c) => !alreadyOffered.has(c.riderId));
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    for (const candidate of eligible) {
-      // 2. Reserve a slot atomically. CHECK (load >= 0 AND load <= capacity) is the hard backstop.
-      const reserveRes = await client.query(
-        `UPDATE riders
-         SET load = load + 1, updated_at = NOW()
-         WHERE id = $1 AND load < capacity
-         RETURNING id`,
-        [candidate.riderId],
+      // 1. Lock the orders row first (global lock order).
+      const orderRes = await client.query(
+        `SELECT id, status, rider_id
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [orderId],
       );
-      if (reserveRes.rowCount === 0) {
-        continue;
+      const order = orderRes.rows[0];
+      if (!order || order.status !== 'READY' || order.rider_id !== null) {
+        await client.query('ROLLBACK');
+        return { status: 'skipped', reason: 'order_not_dispatchable' };
       }
 
-      // 3. Insert pending offer expiring in offerTtlSeconds using database clock.
-      const offerRes = await client.query(
-        `INSERT INTO offers (order_id, rider_id, status, expires_at)
-         VALUES ($1, $2, 'pending', NOW() + ($3 * INTERVAL '1 second'))
-         RETURNING id, order_id, rider_id, expires_at`,
-        [orderId, candidate.riderId, offerTtlSeconds],
+      // Check if there is already a live pending offer (partial unique index also guards this).
+      const pendingRes = await client.query(
+        `SELECT id, expires_at
+         FROM offers
+         WHERE order_id = $1 AND status = 'pending'`,
+        [orderId],
       );
-      createdOffer = offerRes.rows[0];
+      if (pendingRes.rowCount > 0) {
+        await client.query('ROLLBACK');
+        return { status: 'skipped', reason: 'pending_offer_exists', offerId: pendingRes.rows[0].id };
+      }
 
-      await client.query(
-        `INSERT INTO order_events (order_id, event_type, from_status, to_status, actor_id, payload)
-         VALUES ($1, 'OFFER_CREATED', 'READY', 'READY', NULL, $2::jsonb)`,
-        [
-          orderId,
-          JSON.stringify({ offer_id: createdOffer.id, rider_id: createdOffer.rider_id }),
-        ],
+      // Skip riders who have already been offered this order.
+      const priorRes = await client.query(
+        'SELECT rider_id FROM offers WHERE order_id = $1',
+        [orderId],
       );
+      const alreadyOffered = new Set(priorRes.rows.map((row) => row.rider_id));
+      const eligible = newCandidates.filter((c) => !alreadyOffered.has(c.riderId));
+
+      for (const candidate of eligible) {
+        // 2. Reserve a slot atomically. CHECK (load >= 0 AND load <= capacity) is the hard backstop.
+        const reserveRes = await client.query(
+          `UPDATE riders
+           SET load = load + 1, updated_at = NOW()
+           WHERE id = $1 AND load < capacity
+           RETURNING id`,
+          [candidate.riderId],
+        );
+        if (reserveRes.rowCount === 0) {
+          continue;
+        }
+
+        // 3. Insert pending offer expiring in offerTtlSeconds using database clock.
+        const offerRes = await client.query(
+          `INSERT INTO offers (order_id, rider_id, status, expires_at)
+           VALUES ($1, $2, 'pending', NOW() + ($3 * INTERVAL '1 second'))
+           RETURNING id, order_id, rider_id, expires_at`,
+          [orderId, candidate.riderId, offerTtlSeconds],
+        );
+        createdOffer = offerRes.rows[0];
+
+        await client.query(
+          `INSERT INTO order_events (order_id, event_type, from_status, to_status, actor_id, payload)
+           VALUES ($1, 'OFFER_CREATED', 'READY', 'READY', NULL, $2::jsonb)`,
+          [
+            orderId,
+            JSON.stringify({ offer_id: createdOffer.id, rider_id: createdOffer.rider_id }),
+          ],
+        );
+        break;
+      }
+
+      if (createdOffer) {
+        await client.query('COMMIT');
+        break;
+      }
+
+      await client.query('ROLLBACK');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      // Partial unique index violation means another worker inserted a pending offer first.
+      if (err && err.code === '23505') {
+        return { status: 'skipped', reason: 'pending_offer_race' };
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    // Stop widening if Redis returned fewer raw entries than requested (no more riders in radius).
+    if (rawCount < limit) {
       break;
     }
+  }
 
-    if (!createdOffer) {
-      shouldRetry = true;
-      await client.query('ROLLBACK');
-    } else {
-      await client.query('COMMIT');
-    }
-  } catch (err) {
-    await client.query('ROLLBACK');
-    // Partial unique index violation means another worker inserted a pending offer first.
-    if (err && err.code === '23505') {
-      return { status: 'skipped', reason: 'pending_offer_race' };
-    }
-    throw err;
-  } finally {
-    client.release();
+  if (!createdOffer) {
+    shouldRetry = true;
   }
 
   // Schedule jobs strictly AFTER transaction commit.

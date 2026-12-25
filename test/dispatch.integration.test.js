@@ -197,6 +197,44 @@ test('real Postgres + Redis dispatch race integration suite', async (t) => {
 
     const overCap = await pool.query('SELECT id FROM riders WHERE load < 0 OR load > capacity');
     assert.equal(overCap.rowCount, 0);
+
+    // 7. 25 nearer riders at capacity, 1 free rider farther away -> must widen past COUNT 20
+    // Mark the earlier test rider from step 1 as full so it is not chosen ahead of freeRider.
+    await pool.query('UPDATE riders SET load = capacity WHERE id = $1', [rider.id]);
+    const farUserIds = [];
+    for (let i = 0; i < 25; i += 1) {
+      const u = (
+        await pool.query(
+          `INSERT INTO users (email, password_hash, name, role) VALUES ($1, 'x', 'Full', 'rider') RETURNING id`,
+          [`full-${i}@test.local`],
+        )
+      ).rows[0];
+      const fullRider = (
+        await pool.query(
+          'INSERT INTO riders (user_id, capacity, load, is_available, lat, lng) VALUES ($1, 2, 2, TRUE, $2, 77.59) RETURNING id',
+          [u.id, 12.97 + i * 0.0002],
+        )
+      ).rows[0];
+      await recordRiderLocation({ redis, riderId: fullRider.id, lat: 12.97 + i * 0.0002, lng: 77.59 });
+      farUserIds.push(u.id);
+    }
+    const freeUser = (
+      await pool.query(
+        "INSERT INTO users (email, password_hash, name, role) VALUES ('free-far@test.local', 'x', 'Free', 'rider') RETURNING id",
+      )
+    ).rows[0];
+    const freeRider = (
+      await pool.query(
+        'INSERT INTO riders (user_id, capacity, load, is_available, lat, lng) VALUES ($1, 2, 0, TRUE, 12.99, 77.59) RETURNING id',
+        [freeUser.id],
+      )
+    ).rows[0];
+    await recordRiderLocation({ redis, riderId: freeRider.id, lat: 12.99, lng: 77.59 });
+
+    const widenOrder = await createReadyOrder();
+    const widenRes = await dispatchOrder({ pool, redis, orderId: widenOrder });
+    assert.equal(widenRes.status, 'offered');
+    assert.equal(widenRes.offer.rider_id, freeRider.id);
   } finally {
     await resetDb(pool).catch(() => {});
     await redis.del('riders:geo', 'riders:last_seen').catch(() => {});

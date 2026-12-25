@@ -47,11 +47,12 @@ async function recordRiderLocation({
  * Return online riders within `radiusKm` of `(lat, lng)`, sorted by ascending distance.
  * Excludes any rider silent for more than 60 seconds even before the sweeper runs.
  */
-async function findOnlineRidersNear({
+async function findOnlineRidersPage({
   redis,
   lat,
   lng,
   radiusKm = 5,
+  maxCandidates = 20,
   now = () => Date.now(),
 }) {
   const raw = await redis.geosearch(
@@ -64,10 +65,12 @@ async function findOnlineRidersNear({
     'km',
     'WITHDIST',
     'ASC',
+    'COUNT',
+    maxCandidates,
   );
 
   if (!raw || raw.length === 0) {
-    return [];
+    return { riders: [], rawCount: 0 };
   }
 
   const candidates = raw.map(([riderId, distStr]) => ({
@@ -81,10 +84,17 @@ async function findOnlineRidersNear({
   );
 
   const cutoff = now() - RIDER_OFFLINE_MS;
-  return candidates.filter((_candidate, idx) => {
+  const riders = candidates.filter((_candidate, idx) => {
     const score = scores[idx];
     return score !== null && score !== undefined && Number(score) >= cutoff;
   });
+
+  return { riders, rawCount: raw.length };
+}
+
+async function findOnlineRidersNear(options) {
+  const { riders } = await findOnlineRidersPage(options);
+  return riders;
 }
 
 /**
@@ -112,7 +122,7 @@ async function sweepOfflineRiders({ redis, now = () => Date.now() }) {
  * Start a periodic background sweeper for offline riders.
  * Returns a stop() function for graceful shutdown.
  */
-function startOfflineRiderSweeper({ redis, intervalMs = 15_000, now = () => Date.now() }) {
+function startOfflineRiderSweeper({ redis, intervalMs = 30_000, now = () => Date.now() }) {
   const timer = setInterval(() => {
     sweepOfflineRiders({ redis, now }).catch((err) => {
       console.error(
@@ -132,6 +142,7 @@ module.exports = {
   RIDER_OFFLINE_MS,
   trackingChannelForOrder,
   recordRiderLocation,
+  findOnlineRidersPage,
   findOnlineRidersNear,
   sweepOfflineRiders,
   startOfflineRiderSweeper,

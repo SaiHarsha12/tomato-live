@@ -13,7 +13,8 @@ function startDispatchWorker({
   queueName,
   offerTtlSeconds = 30,
   concurrency = 1,
-  drainDelay = 10,
+  drainDelay = 30,
+  stalledInterval = 60_000,
 }) {
   const worker = new Worker(
     queueName,
@@ -51,8 +52,10 @@ function startDispatchWorker({
     {
       connection: queueConnection,
       concurrency,
-      // Longer drainDelay reduces idle Redis polling commands on free/metered tiers.
+      // Longer drainDelay and stalledInterval reduce idle Redis commands on free/metered tiers.
+      // BullMQ still wakes up immediately when a new job is added.
       drainDelay,
+      stalledInterval,
     },
   );
 
