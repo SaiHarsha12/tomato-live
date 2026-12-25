@@ -2,6 +2,7 @@ const { z } = require('zod');
 const { AppError } = require('../../lib/errors');
 const { trackingChannelForOrder, RIDERS_GEO_KEY } = require('../riders/location');
 const { calculateEta, DEFAULT_ROAD_FACTOR, DEFAULT_SPEED_KMH } = require('./eta');
+const { createSharedSubscriberHub } = require('./pubsub');
 
 const uuidParamSchema = z.string().uuid();
 
@@ -13,16 +14,26 @@ function writeSseEvent(res, event, data) {
 /**
  * Create the GET /api/orders/:id/track SSE handler.
  * Access: owning customer or admin only.
+ * All SSE clients share a single Redis subscriber connection via `subscriberHub`.
  */
 function createTrackOrderHandler({
   pool,
   redis,
+  subscriberHub,
   createSubscriber,
   heartbeatMs = 25_000,
   roadFactor = DEFAULT_ROAD_FACTOR,
   speedKmh = DEFAULT_SPEED_KMH,
   now = () => Date.now(),
 }) {
+  const hub =
+    subscriberHub ||
+    createSharedSubscriberHub({
+      createSubscriber:
+        createSubscriber ||
+        (redis && typeof redis.duplicate === 'function' ? () => redis.duplicate() : null),
+    });
+
   return async (req, res, next) => {
     try {
       const orderId = uuidParamSchema.parse(req.params.id);
@@ -90,13 +101,9 @@ function createTrackOrderHandler({
       });
 
       const channel = trackingChannelForOrder(orderId);
-      const subscriber = createSubscriber
-        ? createSubscriber()
-        : redis && typeof redis.duplicate === 'function'
-          ? redis.duplicate()
-          : null;
-
       let closed = false;
+      let releaseSubscription = () => {};
+
       const heartbeatTimer = setInterval(() => {
         if (!closed) {
           res.write(': heartbeat\n\n');
@@ -108,61 +115,52 @@ function createTrackOrderHandler({
         if (closed) return;
         closed = true;
         clearInterval(heartbeatTimer);
-        if (subscriber) {
-          subscriber.unsubscribe(channel).catch(() => {});
-          if (typeof subscriber.quit === 'function') {
-            subscriber.quit().catch(() => {});
-          }
-        }
+        releaseSubscription();
       };
 
       req.on('close', cleanup);
 
-      if (subscriber) {
-        subscriber.on('message', (msgChannel, rawMessage) => {
-          if (closed || msgChannel !== channel) return;
+      releaseSubscription = await hub.subscribe(channel, (rawMessage) => {
+        if (closed) return;
 
-          let msg;
-          try {
-            msg = JSON.parse(rawMessage);
-          } catch (_err) {
-            return;
+        let msg;
+        try {
+          msg = JSON.parse(rawMessage);
+        } catch (_err) {
+          return;
+        }
+
+        if (msg.type === 'rider_location') {
+          riderLocation = { lat: msg.lat, lng: msg.lng };
+          writeSseEvent(res, 'rider_location', {
+            order_id: order.id,
+            rider_id: msg.rider_id,
+            lat: msg.lat,
+            lng: msg.lng,
+            ts: msg.ts,
+          });
+          writeSseEvent(res, 'eta', {
+            order_id: order.id,
+            ...buildEta(),
+          });
+        } else if (msg.type === 'status_change') {
+          currentStatus = msg.status;
+          if (msg.rider_id !== undefined) {
+            order.rider_id = msg.rider_id;
           }
-
-          if (msg.type === 'rider_location') {
-            riderLocation = { lat: msg.lat, lng: msg.lng };
-            writeSseEvent(res, 'rider_location', {
-              order_id: order.id,
-              rider_id: msg.rider_id,
-              lat: msg.lat,
-              lng: msg.lng,
-              ts: msg.ts,
-            });
-            writeSseEvent(res, 'eta', {
-              order_id: order.id,
-              ...buildEta(),
-            });
-          } else if (msg.type === 'status_change') {
-            currentStatus = msg.status;
-            if (msg.rider_id !== undefined) {
-              order.rider_id = msg.rider_id;
-            }
-            writeSseEvent(res, 'status', {
-              order_id: order.id,
-              status: msg.status,
-              from_status: msg.from_status,
-              rider_id: order.rider_id,
-              ts: msg.ts,
-            });
-            writeSseEvent(res, 'eta', {
-              order_id: order.id,
-              ...buildEta(),
-            });
-          }
-        });
-
-        await subscriber.subscribe(channel);
-      }
+          writeSseEvent(res, 'status', {
+            order_id: order.id,
+            status: msg.status,
+            from_status: msg.from_status,
+            rider_id: order.rider_id,
+            ts: msg.ts,
+          });
+          writeSseEvent(res, 'eta', {
+            order_id: order.id,
+            ...buildEta(),
+          });
+        }
+      });
     } catch (err) {
       return next(err);
     }

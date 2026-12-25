@@ -237,8 +237,51 @@ test('GET /api/orders/:id/track streams snapshot, location, status, eta, heartbe
     assert.match(raw, /: heartbeat/);
 
     assert.equal(unsubscribedChannel, channel);
-    assert.equal(quitCalled, true);
+    // Shared subscriber hub keeps the single connection open across clients (not quit per client).
+    assert.equal(quitCalled, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('multiple SSE clients share a single Redis subscriber connection', async () => {
+  const { createSharedSubscriberHub } = require('../src/modules/tracking/pubsub');
+  const { EventEmitter: EE } = require('node:events');
+
+  let createCalls = 0;
+  const sub = new EE();
+  const subscribed = [];
+  const unsubscribed = [];
+  let quitCalls = 0;
+  sub.subscribe = async (ch) => subscribed.push(ch);
+  sub.unsubscribe = async (ch) => unsubscribed.push(ch);
+  sub.quit = async () => { quitCalls += 1; };
+
+  const hub = createSharedSubscriberHub({
+    createSubscriber: () => {
+      createCalls += 1;
+      return sub;
+    },
+  });
+
+  const gotA = [];
+  const gotB = [];
+  const unsubA = await hub.subscribe('order:1:tracking', (msg) => gotA.push(msg));
+  const unsubB = await hub.subscribe('order:1:tracking', (msg) => gotB.push(msg));
+
+  assert.equal(createCalls, 1);
+  assert.deepEqual(subscribed, ['order:1:tracking']);
+
+  sub.emit('message', 'order:1:tracking', 'hello');
+  assert.deepEqual(gotA, ['hello']);
+  assert.deepEqual(gotB, ['hello']);
+
+  unsubA();
+  assert.equal(unsubscribed.length, 0); // B is still subscribed
+
+  unsubB();
+  assert.deepEqual(unsubscribed, ['order:1:tracking']); // last client left
+
+  await hub.close();
+  assert.equal(quitCalls, 1);
 });

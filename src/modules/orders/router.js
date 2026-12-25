@@ -5,6 +5,7 @@ const { AppError } = require('../../lib/errors');
 const { requireAuth, requireRole, canAccessOrder } = require('../../lib/middleware');
 const { trackingChannelForOrder } = require('../riders/location');
 const { createTrackOrderHandler } = require('../tracking/sse');
+const { createSharedSubscriberHub } = require('../tracking/pubsub');
 const { ORDER_STATUSES, assertCanTransition } = require('./transitions');
 
 const orderItemSchema = z.object({
@@ -74,6 +75,12 @@ function createOrdersRouter({
 }) {
   const router = express.Router();
   const auth = requireAuth(jwtSecret);
+  const subscriberHub = createSharedSubscriberHub({
+    createSubscriber:
+      createSubscriber ||
+      (redis && typeof redis.duplicate === 'function' ? () => redis.duplicate() : null),
+  });
+  router.subscriberHub = subscriberHub;
 
   // GET /api/orders/:id/track - SSE live tracking for owning customer or admin
   router.get(
@@ -82,7 +89,7 @@ function createOrdersRouter({
     createTrackOrderHandler({
       pool,
       redis,
-      createSubscriber,
+      subscriberHub,
       heartbeatMs: trackingConfig.heartbeatMs,
       roadFactor: trackingConfig.roadFactor,
       speedKmh: trackingConfig.speedKmh,

@@ -35,6 +35,8 @@ function createApp({
   checkRedis,
 } = {}) {
   const app = express();
+  // Trust the first proxy hop (e.g. Render) so req.ip reflects the real client IP for rate limiting.
+  app.set('trust proxy', 1);
 
   app.use(requestLogger);
 
