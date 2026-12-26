@@ -235,6 +235,98 @@ test('real Postgres + Redis dispatch race integration suite', async (t) => {
     const widenRes = await dispatchOrder({ pool, redis, orderId: widenOrder });
     assert.equal(widenRes.status, 'offered');
     assert.equal(widenRes.offer.rider_id, freeRider.id);
+
+    // 8. Redis flush mid-flow recovery:
+    // Simulate Render Key Value losing all data (GEO + last_seen + delayed expiry/dispatch jobs).
+    await resetDb(pool);
+    await redis.del('riders:geo', 'riders:last_seen');
+
+    const recCust = (
+      await pool.query(
+        "INSERT INTO users (email, password_hash, name, role) VALUES ('rc@test.local', 'x', 'RC', 'customer') RETURNING id",
+      )
+    ).rows[0];
+    const recOwner = (
+      await pool.query(
+        "INSERT INTO users (email, password_hash, name, role) VALUES ('ro@test.local', 'x', 'RO', 'restaurant') RETURNING id",
+      )
+    ).rows[0];
+    const recRiderUser = (
+      await pool.query(
+        "INSERT INTO users (email, password_hash, name, role) VALUES ('rd@test.local', 'x', 'RD', 'rider') RETURNING id",
+      )
+    ).rows[0];
+    const recRest = (
+      await pool.query(
+        "INSERT INTO restaurants (owner_id, name, lat, lng) VALUES ($1, 'RR', 12.97, 77.59) RETURNING id",
+        [recOwner.id],
+      )
+    ).rows[0];
+    const recRider = (
+      await pool.query(
+        'INSERT INTO riders (user_id, capacity, load, is_available, lat, lng) VALUES ($1, 2, 0, TRUE, 12.97, 77.59) RETURNING id',
+        [recRiderUser.id],
+      )
+    ).rows[0];
+
+    await recordRiderLocation({ redis, riderId: recRider.id, lat: 12.97, lng: 77.59 });
+
+    const recOrderId = (
+      await pool.query(
+        "INSERT INTO orders (customer_id, restaurant_id, status, payment_status, total, delivery_lat, delivery_lng) VALUES ($1, $2, 'READY', 'paid', 500, 12.97, 77.59) RETURNING id",
+        [recCust.id, recRest.id],
+      )
+    ).rows[0].id;
+
+    // Dispatch creates a pending offer and reserves load = 1
+    const firstOffer = await dispatchOrder({ pool, redis, orderId: recOrderId });
+    assert.equal(firstOffer.status, 'offered');
+    assert.equal(
+      (await pool.query('SELECT load FROM riders WHERE id = $1', [recRider.id])).rows[0].load,
+      1,
+    );
+
+    // Wipe Redis completely (simulates free Redis restart losing delayed expiry & dispatch jobs)
+    await redis.flushdb();
+
+    // Also age the offer past expires_at (its delayed job is gone)
+    await pool.query("UPDATE offers SET expires_at = NOW() - INTERVAL '5 seconds' WHERE id = $1", [
+      firstOffer.offer.id,
+    ]);
+
+    // Also insert a second READY order with no offer whose dispatch job was lost
+    const strandedOrderId = (
+      await pool.query(
+        "INSERT INTO orders (customer_id, restaurant_id, status, payment_status, total, delivery_lat, delivery_lng) VALUES ($1, $2, 'READY', 'paid', 500, 12.97, 77.59) RETURNING id",
+        [recCust.id, recRest.id],
+      )
+    ).rows[0].id;
+
+    // Periodic sweeper expires overdue offer, releases load exactly once, and finds both READY orders
+    const enqueuedIds = [];
+    const fakeQueue = {
+      add: async (_name, data) => {
+        if (data?.orderId) enqueuedIds.push(data.orderId);
+      },
+    };
+    const sweepRes = await sweepStrandedOrders({ pool, dispatchQueue: fakeQueue });
+    assert.equal(sweepRes.expiredCount, 1);
+    assert.equal(
+      (await pool.query('SELECT load FROM riders WHERE id = $1', [recRider.id])).rows[0].load,
+      0,
+    );
+    assert.ok(enqueuedIds.includes(recOrderId));
+    assert.ok(enqueuedIds.includes(strandedOrderId));
+
+    // Before next ping, rider is safely treated as offline (no stale Postgres backfill)
+    const offlineAttempt = await dispatchOrder({ pool, redis, orderId: strandedOrderId });
+    assert.equal(offlineAttempt.status, 'no_rider_available');
+
+    // Once rider pings again, READY order gets offered cleanly
+    await recordRiderLocation({ redis, riderId: recRider.id, lat: 12.97, lng: 77.59 });
+    const recoveredOffer = await dispatchOrder({ pool, redis, orderId: strandedOrderId });
+    assert.equal(recoveredOffer.status, 'offered');
+    assert.equal(recoveredOffer.offer.rider_id, recRider.id);
   } finally {
     await resetDb(pool).catch(() => {});
     await redis.del('riders:geo', 'riders:last_seen').catch(() => {});

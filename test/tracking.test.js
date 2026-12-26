@@ -285,3 +285,28 @@ test('multiple SSE clients share a single Redis subscriber connection', async ()
   await hub.close();
   assert.equal(quitCalls, 1);
 });
+
+test('shared Redis subscriber hub automatically resubscribes active channels after reconnect', async () => {
+  const { createSharedSubscriberHub } = require('../src/modules/tracking/pubsub');
+  const { EventEmitter: EE } = require('node:events');
+
+  const sub = new EE();
+  const subscribeCalls = [];
+  sub.subscribe = async (...chs) => subscribeCalls.push(chs);
+  sub.unsubscribe = async () => {};
+  sub.quit = async () => {};
+
+  const hub = createSharedSubscriberHub({ createSubscriber: () => sub });
+  await hub.subscribe('order:10:tracking', () => {});
+  await hub.subscribe('order:20:tracking', () => {});
+
+  // First 'ready' fires on initial connect; ignore duplicate subscribe on initial connect
+  sub.emit('ready');
+  assert.equal(subscribeCalls.length, 2);
+
+  // Subsequent 'ready' fires after Redis reconnect -> must resubscribe all active channels
+  sub.emit('ready');
+  assert.deepEqual(subscribeCalls[2].sort(), ['order:10:tracking', 'order:20:tracking']);
+
+  await hub.close();
+});

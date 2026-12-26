@@ -13,6 +13,7 @@ function createSharedSubscriberHub({ createSubscriber } = {}) {
     if (!attachPromise) {
       attachPromise = Promise.resolve().then(async () => {
         const sub = createSubscriber();
+        let hasConnectedOnce = false;
         sub.on('message', (channel, rawMessage) => {
           const listeners = listenersByChannel.get(channel);
           if (!listeners) return;
@@ -20,6 +21,28 @@ function createSharedSubscriberHub({ createSubscriber } = {}) {
             listener(rawMessage);
           }
         });
+        // Resubscribe all active channels automatically after a Redis reconnect/restart
+        // so live SSE /track streams keep receiving events without client reconnects.
+        if (typeof sub.on === 'function') {
+          sub.on('ready', () => {
+            if (!hasConnectedOnce) {
+              hasConnectedOnce = true;
+              return;
+            }
+            const channels = [...listenersByChannel.keys()];
+            if (channels.length > 0 && typeof sub.subscribe === 'function') {
+              sub.subscribe(...channels).catch((err) => {
+                console.error(
+                  JSON.stringify({
+                    level: 'error',
+                    component: 'tracking-pubsub',
+                    message: `Resubscribe failed: ${err.message}`,
+                  }),
+                );
+              });
+            }
+          });
+        }
         subscriber = sub;
         return sub;
       });

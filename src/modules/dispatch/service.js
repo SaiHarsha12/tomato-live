@@ -302,14 +302,21 @@ async function sweepStrandedOrders({ pool, dispatchQueue, now = () => Date.now()
   return { expiredCount: overdueRes.rowCount, enqueued };
 }
 
-function startDispatchSweeper({ pool, dispatchQueue, intervalMs = 15_000, now = () => Date.now() }) {
-  const timer = setInterval(() => {
+function startDispatchSweeper({ pool, dispatchQueue, intervalMs = 30_000, now = () => Date.now() }) {
+  const runSweep = () => {
     sweepStrandedOrders({ pool, dispatchQueue, now }).catch((err) => {
       console.error(
         JSON.stringify({ level: 'error', component: 'dispatch-sweeper', message: err.message }),
       );
     });
-  }, intervalMs);
+  };
+
+  // Run once immediately on startup so orders/offers stranded across a Redis restart recover fast.
+  // Note: we intentionally do NOT backfill riders.lat/lng from Postgres into Redis because
+  // live 5s pings are not written to Postgres; waiting for the next ping avoids dispatching to stale/offline riders.
+  runSweep();
+
+  const timer = setInterval(runSweep, intervalMs);
   timer.unref();
   return () => clearInterval(timer);
 }
