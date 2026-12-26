@@ -6,25 +6,31 @@ const { verifyToken } = require('./auth');
  */
 function requireAuth(jwtSecret) {
   return (req, _res, next) => {
+    const t0 = performance.now();
+    const done = (err) => {
+      req.addTiming?.('authMs', performance.now() - t0);
+      return next(err);
+    };
+
     const header = req.get('authorization');
     if (!header || !header.startsWith('Bearer ')) {
-      return next(new AppError(401, 'UNAUTHORIZED', 'Missing or invalid Authorization header'));
+      return done(new AppError(401, 'UNAUTHORIZED', 'Missing or invalid Authorization header'));
     }
 
     const token = header.slice('Bearer '.length).trim();
     if (!token) {
-      return next(new AppError(401, 'UNAUTHORIZED', 'Missing bearer token'));
+      return done(new AppError(401, 'UNAUTHORIZED', 'Missing bearer token'));
     }
 
     try {
       const payload = verifyToken(token, jwtSecret);
       if (!payload.sub || !payload.role) {
-        return next(new AppError(401, 'UNAUTHORIZED', 'Invalid token payload'));
+        return done(new AppError(401, 'UNAUTHORIZED', 'Invalid token payload'));
       }
       req.user = { id: payload.sub, role: payload.role };
-      return next();
+      return done();
     } catch (_err) {
-      return next(new AppError(401, 'UNAUTHORIZED', 'Invalid or expired token'));
+      return done(new AppError(401, 'UNAUTHORIZED', 'Invalid or expired token'));
     }
   };
 }

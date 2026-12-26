@@ -7,30 +7,52 @@ const { startOfflineRiderSweeper } = require('./modules/riders/location');
 const { startDispatchWorker } = require('./modules/dispatch/workerRunner');
 const { createApp } = require('./app');
 
+/**
+ * Retry an async startup task with capped exponential backoff without crashing the API process.
+ */
+function retryInBackground(label, fn, { initialDelayMs = 1000, maxDelayMs = 30_000 } = {}) {
+  let stopped = false;
+  let attempt = 0;
+
+  const run = async () => {
+    if (stopped) return;
+    attempt += 1;
+    try {
+      await fn();
+    } catch (err) {
+      const delay = Math.min(initialDelayMs * 2 ** (attempt - 1), maxDelayMs);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          component: label,
+          attempt,
+          retryInMs: delay,
+          message: err.message,
+        }),
+      );
+      if (!stopped) {
+        const timer = setTimeout(run, delay);
+        timer.unref();
+      }
+    }
+  };
+
+  run();
+  return () => {
+    stopped = true;
+  };
+}
+
 async function start() {
   const env = loadEnv();
   const pool = createPool(env.DATABASE_URL);
   const redis = createRedisClient(env.REDIS_URL);
   const queueRedis = createRedisClient(env.REDIS_URL, { forBullMQ: true });
 
-  await Promise.all([redis.connect(), queueRedis.connect()]);
-
   const dispatchQueue = createDispatchQueue({
     queueName: env.DISPATCH_QUEUE_NAME,
     connection: queueRedis,
   });
-
-  // Seed admin idempotently if ADMIN_EMAIL and ADMIN_PASSWORD are provided.
-  if (env.ADMIN_EMAIL && env.ADMIN_PASSWORD) {
-    const seeded = await seedAdmin(pool, {
-      email: env.ADMIN_EMAIL,
-      password: env.ADMIN_PASSWORD,
-      name: env.ADMIN_NAME,
-    });
-    if (seeded.seeded) {
-      console.log(JSON.stringify({ level: 'info', message: 'Admin user seeded from env vars' }));
-    }
-  }
 
   const app = createApp({
     pool,
@@ -61,38 +83,64 @@ async function start() {
 
   const stopSweeper = startOfflineRiderSweeper({ redis });
 
-  // Optionally run the BullMQ dispatch worker inside this process on single-service free hosts.
-  let inlineWorker = null;
-  let inlineWorkerRedis = null;
-  if (env.RUN_WORKER_INLINE) {
-    // BullMQ workers use blocking commands and need a dedicated Redis connection separate from Queue.
-    inlineWorkerRedis = createRedisClient(env.REDIS_URL, { forBullMQ: true });
-    await inlineWorkerRedis.connect();
-    inlineWorker = startDispatchWorker({
-      pool,
-      redis,
-      queueConnection: inlineWorkerRedis,
-      dispatchQueue,
-      queueName: env.DISPATCH_QUEUE_NAME,
-      offerTtlSeconds: env.DISPATCH_OFFER_TTL_SECONDS,
-    });
-  }
-
+  // Bind HTTP port immediately so health checks respond even while dependencies reconnect.
   const server = app.listen(env.PORT, () => {
     console.log(
       JSON.stringify({
         level: 'info',
         time: new Date().toISOString(),
         message: `Tomato Live API listening on port ${env.PORT}`,
+        port: env.PORT,
         env: env.NODE_ENV,
-        evalEnabled: env.ENABLE_EVAL,
-        workerInline: env.RUN_WORKER_INLINE,
+        ENABLE_EVAL: env.ENABLE_EVAL,
+        RUN_WORKER_INLINE: env.RUN_WORKER_INLINE,
+        webhookSecretSet: Boolean(env.PAYMENT_WEBHOOK_SECRET),
       }),
     );
   });
 
+  // Connect Redis clients and seed admin in the background with backoff (never exit on failure).
+  const stopRetries = [];
+  stopRetries.push(retryInBackground('redis-api-connect', () => redis.connect()));
+  stopRetries.push(retryInBackground('redis-queue-connect', () => queueRedis.connect()));
+
+  if (env.ADMIN_EMAIL && env.ADMIN_PASSWORD) {
+    stopRetries.push(
+      retryInBackground('admin-seed', async () => {
+        const seeded = await seedAdmin(pool, {
+          email: env.ADMIN_EMAIL,
+          password: env.ADMIN_PASSWORD,
+          name: env.ADMIN_NAME,
+        });
+        if (seeded.seeded) {
+          console.log(JSON.stringify({ level: 'info', message: 'Admin user seeded from env vars' }));
+        }
+      }),
+    );
+  }
+
+  let inlineWorker = null;
+  let inlineWorkerRedis = null;
+  if (env.RUN_WORKER_INLINE) {
+    inlineWorkerRedis = createRedisClient(env.REDIS_URL, { forBullMQ: true });
+    stopRetries.push(
+      retryInBackground('inline-worker-start', async () => {
+        await inlineWorkerRedis.connect();
+        inlineWorker = startDispatchWorker({
+          pool,
+          redis,
+          queueConnection: inlineWorkerRedis,
+          dispatchQueue,
+          queueName: env.DISPATCH_QUEUE_NAME,
+          offerTtlSeconds: env.DISPATCH_OFFER_TTL_SECONDS,
+        });
+      }),
+    );
+  }
+
   async function shutdown(signal) {
     console.log(JSON.stringify({ level: 'info', message: `Received ${signal}, shutting down` }));
+    for (const stop of stopRetries) stop();
     stopSweeper();
     if (inlineWorker) {
       await inlineWorker.stop();

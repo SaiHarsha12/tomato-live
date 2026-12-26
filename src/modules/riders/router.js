@@ -16,10 +16,12 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
   const auth = requireAuth(jwtSecret);
 
   async function assertRiderOwner(req, riderId) {
+    const t0 = performance.now();
     const riderRes = await pool.query(
       'SELECT id, user_id FROM riders WHERE id = $1',
       [riderId],
     );
+    req.addTiming?.('dbMs', performance.now() - t0);
     const rider = riderRes.rows[0];
     if (!rider) {
       throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider not found');
@@ -39,6 +41,7 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
       await assertRiderOwner(req, riderId);
 
       // Read-only lookup of active orders assigned to this rider (no Postgres write per ping).
+      const tOrders = performance.now();
       const activeOrdersRes = await pool.query(
         `SELECT id
          FROM orders
@@ -46,8 +49,10 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
            AND status NOT IN ('DELIVERED', 'CANCELLED')`,
         [riderId],
       );
+      req.addTiming?.('dbMs', performance.now() - tOrders);
       const activeOrderIds = activeOrdersRes.rows.map((row) => row.id);
 
+      const tRedis = performance.now();
       const result = await recordRiderLocation({
         redis,
         riderId,
@@ -56,6 +61,7 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
         activeOrderIds,
         now,
       });
+      req.addTiming?.('redisMs', performance.now() - tRedis);
 
       return res.status(200).json({
         rider_id: riderId,
@@ -75,6 +81,7 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
       const riderId = uuidParamSchema.parse(req.params.id);
       await assertRiderOwner(req, riderId);
 
+      const tOffers = performance.now();
       const offersRes = await pool.query(
         `SELECT id AS offer_id, order_id
          FROM offers
@@ -84,6 +91,7 @@ function createRidersRouter({ pool, redis, jwtSecret, now = () => Date.now() }) 
          ORDER BY created_at ASC`,
         [riderId],
       );
+      req.addTiming?.('dbMs', performance.now() - tOffers);
 
       return res.status(200).json({ offers: offersRes.rows });
     } catch (err) {

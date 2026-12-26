@@ -11,6 +11,10 @@ function createRedisClient(redisUrl, { forBullMQ = false } = {}) {
     enableReadyCheck: true,
     // Connect explicitly on startup so health checks and tests control connection timing.
     lazyConnect: true,
+    // Exponential backoff capped at 10s so transient Redis outages never crash the process.
+    retryStrategy(times) {
+      return Math.min(times * 250, 10_000);
+    },
   });
 
   client.on('error', (err) => {

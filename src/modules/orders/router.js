@@ -110,6 +110,7 @@ function createOrdersRouter({
       // Total is always computed on the server in integer minor units.
       const total = input.items.reduce((sum, item) => sum + item.qty * item.price, 0);
 
+      const tDb = performance.now();
       const client = await pool.connect();
       let responseStatus = 201;
       let responseBody;
@@ -203,6 +204,7 @@ function createOrdersRouter({
         throw err;
       } finally {
         client.release();
+        req.addTiming?.('dbMs', performance.now() - tDb);
       }
 
       return res.status(responseStatus).json(responseBody);

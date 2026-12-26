@@ -2,14 +2,17 @@
 /**
  * Tomato Live end-to-end load & invariant simulator.
  *
+ * Strictly scoped to order IDs created in THIS run so leftover orders from
+ * earlier runs never distort counts, delivery completion, or invariants.
+ *
  * Usage:
  *   node scripts/simulate.js http://localhost:3001
- *   node scripts/simulate.js http://localhost:3001 --burst   # 300 orders over 2 minutes
+ *   node scripts/simulate.js https://tomato-live-63vs.onrender.com --burst   # 300 orders over 2 minutes
  *
  * Required env vars:
  *   PAYMENT_WEBHOOK_SECRET  - must match the target server's secret to sign webhooks
  * Optional env vars:
- *   DATABASE_URL            - if set, runs direct Postgres counts & invariant checks at the end
+ *   DATABASE_URL            - if set, runs scoped Postgres invariant checks at the end
  */
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
@@ -38,7 +41,8 @@ function parseArgs(argv) {
     ignoreRate: getNum('--ignore-rate', 0.2),
     // 2.5s interval for 100 riders = ~40 offer polls/sec total (well under 100/sec).
     offerPollIntervalMs: getNum('--poll-ms', 2500),
-    settleSeconds: getNum('--settle', 60),
+    // Keep pinging/polling up to 4 minutes after the last order is submitted.
+    settleSeconds: getNum('--settle', 240),
     lat: getNum('--lat', 12.9716),
     lng: getNum('--lng', 77.5946),
   };
@@ -102,6 +106,10 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isTerminalStatus(status) {
+  return status === 'DELIVERED' || status === 'CANCELLED';
+}
+
 async function main() {
   const cfg = parseArgs(process.argv);
   const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET;
@@ -132,10 +140,25 @@ async function main() {
   }
 
   const { riders, restaurants, customers } = actorsRes.body;
+  const riderIds = riders.map((r) => r.id);
   console.log(`Created ${riders.length} riders, ${restaurants.length} restaurants, ${customers.length} customers.`);
 
-  // 2. Start 5-second rider location pings
+  // Strict per-run tracking state
+  const thisRunOrderIds = [];
+  const thisRunOrderSet = new Set();
+  const restaurantByOrder = new Map();
+  const readyAtByOrder = new Map(); // orderId -> performance.now()
+  const firstOfferMsByOrder = new Map(); // orderId -> ms from READY to first seen offer
+  const terminalOrders = new Set(); // orderId whose status reached DELIVERED or CANCELLED
+  const ignoredOffers = new Set();
+  const acceptedOrdersByOffer = new Map();
+  const activeCountByRider = new Map(); // riderId -> current active count
+  let maxActiveOrdersPerRider = 0;
+
   let stopBackground = false;
+  const deliveryTasks = [];
+
+  // 2. Start 5-second rider location pings
   const pingLoop = (async () => {
     while (!stopBackground) {
       await Promise.all(
@@ -157,13 +180,16 @@ async function main() {
     }
   })();
 
-  // 3. Track ignored offers and delivery completion tasks
-  const ignoredOffers = new Set();
-  const orderIds = [];
-  const restaurantByOrder = new Map();
-  const acceptedOrdersByOffer = new Map();
-  const deliveryTasks = [];
-  let deliveredCount = 0;
+  function trackRiderAccept(riderId) {
+    const next = (activeCountByRider.get(riderId) || 0) + 1;
+    activeCountByRider.set(riderId, next);
+    if (next > maxActiveOrdersPerRider) maxActiveOrdersPerRider = next;
+  }
+
+  function trackRiderRelease(riderId) {
+    const next = Math.max((activeCountByRider.get(riderId) || 0) - 1, 0);
+    activeCountByRider.set(riderId, next);
+  }
 
   async function completeDelivery(rider, orderId) {
     await sleep(1_500);
@@ -180,7 +206,13 @@ async function main() {
         body: JSON.stringify({ status: 'PICKED_UP' }),
       },
     );
-    if (!pickupRes.ok) return;
+    if (!pickupRes.ok) {
+      if (pickupRes.body?.status && isTerminalStatus(pickupRes.body.status)) {
+        terminalOrders.add(orderId);
+        trackRiderRelease(rider.id);
+      }
+      return;
+    }
 
     await sleep(2_500);
     const deliverRes = await timedFetch(
@@ -197,11 +229,12 @@ async function main() {
       },
     );
     if (deliverRes.ok) {
-      deliveredCount += 1;
+      terminalOrders.add(orderId);
+      trackRiderRelease(rider.id);
     }
   }
 
-  // 4. Offer polling + accept + delivery loop (< 100 polls/sec total)
+  // 3. Offer polling + accept + delivery loop (< 100 polls/sec total, strictly THIS run's orders)
   const acceptLoop = (async () => {
     while (!stopBackground) {
       const batchStart = Date.now();
@@ -219,12 +252,23 @@ async function main() {
             if (!offersRes.ok || !Array.isArray(offersRes.body?.offers)) return;
 
             for (const offer of offersRes.body.offers) {
+              // Ignore offers belonging to earlier runs.
+              if (!thisRunOrderSet.has(offer.order_id)) continue;
+
+              // Record READY -> first offer latency once per order.
+              if (!firstOfferMsByOrder.has(offer.order_id) && readyAtByOrder.has(offer.order_id)) {
+                firstOfferMsByOrder.set(
+                  offer.order_id,
+                  performance.now() - readyAtByOrder.get(offer.order_id),
+                );
+              }
+
               if (ignoredOffers.has(offer.offer_id)) continue;
-              // Ignore ~ignoreRate of offers on first sight to force expiry & re-dispatch.
               if (Math.random() < cfg.ignoreRate) {
                 ignoredOffers.add(offer.offer_id);
                 continue;
               }
+
               const acceptRes = await timedFetch(
                 metrics,
                 'rider_accept_offer',
@@ -236,13 +280,12 @@ async function main() {
               );
               if (acceptRes.ok) {
                 acceptedOrdersByOffer.set(offer.offer_id, offer.order_id);
-                // Move accepted order through PICKED_UP -> DELIVERED to free rider capacity.
+                trackRiderAccept(rider.id);
                 deliveryTasks.push(completeDelivery(rider, offer.order_id));
               }
             }
           }),
         );
-        // Spread each 10-rider chunk across the poll window so we never burst > 100 polls/s.
         await sleep(Math.max(100, Math.floor(cfg.offerPollIntervalMs / 10)));
       }
       const elapsed = Date.now() - batchStart;
@@ -252,7 +295,7 @@ async function main() {
     }
   })();
 
-  // 5. Create, pay (signed webhook), accept, and mark READY for all orders
+  // 4. Create, pay (signed webhook), accept, and mark READY for all orders in this run
   const spacingMs = cfg.durationSeconds > 0 ? (cfg.durationSeconds * 1000) / cfg.orders : 0;
 
   const processOrder = async (i) => {
@@ -279,7 +322,8 @@ async function main() {
     if (!createRes.ok) return;
 
     const order = createRes.body;
-    orderIds.push(order.id);
+    thisRunOrderIds.push(order.id);
+    thisRunOrderSet.add(order.id);
     restaurantByOrder.set(order.id, restaurant);
 
     const rawWebhook = JSON.stringify({
@@ -310,14 +354,22 @@ async function main() {
     );
     if (!accRes.ok) return;
 
-    await timedFetch(metrics, 'order_ready', `${cfg.baseUrl}/api/orders/${order.id}/status`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${restaurant.token}`,
+    const readyRes = await timedFetch(
+      metrics,
+      'order_ready',
+      `${cfg.baseUrl}/api/orders/${order.id}/status`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${restaurant.token}`,
+        },
+        body: JSON.stringify({ status: 'READY' }),
       },
-      body: JSON.stringify({ status: 'READY' }),
-    });
+    );
+    if (readyRes.ok) {
+      readyAtByOrder.set(order.id, performance.now());
+    }
   };
 
   if (spacingMs > 0) {
@@ -335,72 +387,93 @@ async function main() {
     }
   }
 
-  console.log(`All ${orderIds.length} orders submitted; waiting up to ${cfg.settleSeconds}s for dispatch, timeouts, and deliveries to finish...`);
+  console.log(
+    `All ${thisRunOrderIds.length} orders submitted; keeping riders pinging/polling until all are DELIVERED or CANCELLED (cap: ${cfg.settleSeconds}s)...`,
+  );
+
   const settleDeadline = Date.now() + cfg.settleSeconds * 1000;
-  while (Date.now() < settleDeadline && deliveredCount < orderIds.length) {
+  while (Date.now() < settleDeadline && terminalOrders.size < thisRunOrderIds.length) {
     await sleep(2_000);
   }
 
   stopBackground = true;
   await Promise.allSettled([pingLoop, acceptLoop, ...deliveryTasks]);
 
-  // 6. Verify invariants
-  const violations = [];
+  // 5. Fetch final status strictly for THIS run's orders
+  const statusCounts = {};
   const stranded = [];
-  for (const orderId of orderIds) {
-    const rest = restaurantByOrder.get(orderId);
-    const res = await fetch(`${cfg.baseUrl}/api/orders/${orderId}`, {
-      headers: { Authorization: `Bearer ${rest.token}` },
-    });
-    if (!res.ok) continue;
-    const order = await res.json();
-    if (order.status === 'READY' && !order.rider_id) {
-      stranded.push(orderId);
-    }
-  }
-  if (stranded.length > 0) {
-    violations.push(`Stranded READY orders with no rider: ${stranded.length}`);
+  for (let i = 0; i < thisRunOrderIds.length; i += 20) {
+    const batch = thisRunOrderIds.slice(i, i + 20);
+    await Promise.all(
+      batch.map(async (orderId) => {
+        const rest = restaurantByOrder.get(orderId);
+        const res = await fetch(`${cfg.baseUrl}/api/orders/${orderId}`, {
+          headers: { Authorization: `Bearer ${rest.token}` },
+        });
+        if (!res.ok) {
+          statusCounts.FETCH_ERROR = (statusCounts.FETCH_ERROR || 0) + 1;
+          return;
+        }
+        const order = await res.json();
+        statusCounts[order.status] = (statusCounts[order.status] || 0) + 1;
+        if (order.status === 'READY' && !order.rider_id) {
+          stranded.push(orderId);
+        }
+      }),
+    );
   }
 
+  // 6. Verify invariants strictly for THIS run
+  const violations = [];
+  if (stranded.length > 0) {
+    violations.push(`Stranded READY orders with no rider (this run): ${stranded.length}`);
+  }
+  if (maxActiveOrdersPerRider > cfg.riderCapacity) {
+    violations.push(
+      `Rider exceeded capacity during run: maxActive=${maxActiveOrdersPerRider} > capacity=${cfg.riderCapacity}`,
+    );
+  }
+
+  const readyToOfferValues = [...firstOfferMsByOrder.values()];
+  const readyToFirstOffer = {
+    count: readyToOfferValues.length,
+    p50Ms: percentile(readyToOfferValues, 50),
+    p95Ms: percentile(readyToOfferValues, 95),
+    maxMs: readyToOfferValues.length ? Math.round(Math.max(...readyToOfferValues)) : 0,
+  };
+
   let dbSummary = null;
-  if (process.env.DATABASE_URL) {
+  if (process.env.DATABASE_URL && thisRunOrderIds.length > 0) {
     const { createPool } = require('../src/db/pool');
     const pool = createPool(process.env.DATABASE_URL);
     try {
-      const ordersByStatus = (
-        await pool.query('SELECT status, COUNT(*)::int AS count FROM orders GROUP BY status ORDER BY status')
-      ).rows;
-      const offersByStatus = (
-        await pool.query('SELECT status, COUNT(*)::int AS count FROM offers GROUP BY status ORDER BY status')
-      ).rows;
       const dupRes = await pool.query(
         `SELECT order_id, COUNT(*)::int AS cnt
          FROM offers
          WHERE status = 'accepted'
+           AND order_id = ANY($1::uuid[])
          GROUP BY order_id
          HAVING COUNT(*) > 1`,
+        [thisRunOrderIds],
       );
       if (dupRes.rowCount > 0) {
-        violations.push(`Orders with >1 accepted rider offer: ${dupRes.rowCount}`);
+        violations.push(`Orders with >1 accepted rider offer (this run): ${dupRes.rowCount}`);
       }
 
       const overCapRes = await pool.query(
-        'SELECT id, load, capacity FROM riders WHERE load < 0 OR load > capacity',
+        `SELECT id, load, capacity
+         FROM riders
+         WHERE id = ANY($1::uuid[])
+           AND (load < 0 OR load > capacity)`,
+        [riderIds],
       );
       if (overCapRes.rowCount > 0) {
-        violations.push(`Riders violating capacity invariant: ${overCapRes.rowCount}`);
+        violations.push(`Riders violating capacity invariant (this run): ${overCapRes.rowCount}`);
       }
 
-      const strandedDb = (
-        await pool.query("SELECT COUNT(*)::int AS count FROM orders WHERE status = 'READY' AND rider_id IS NULL")
-      ).rows[0].count;
-
       dbSummary = {
-        orders_by_status: ordersByStatus,
-        offers_by_status: offersByStatus,
-        double_assignments: dupRes.rowCount,
-        capacity_violations: overCapRes.rowCount,
-        stranded_orders: strandedDb,
+        double_assignments_this_run: dupRes.rowCount,
+        capacity_violations_this_run: overCapRes.rowCount,
       };
     } finally {
       await pool.end();
@@ -409,12 +482,15 @@ async function main() {
 
   console.log('\n=== Simulation Metrics ===');
   console.table(metrics.summary());
-  console.log(`Orders created: ${orderIds.length}`);
-  console.log(`Orders delivered: ${deliveredCount}`);
-  console.log(`Ignored offers (forced timeouts): ${ignoredOffers.size}`);
-  console.log(`Accepted offers recorded: ${acceptedOrdersByOffer.size}`);
+  console.log(`Orders created (this run): ${thisRunOrderIds.length}`);
+  console.log(`Orders by final status (this run): ${JSON.stringify(statusCounts)}`);
+  console.log(`Stranded orders (this run, READY with no rider): ${stranded.length}`);
+  console.log(`READY -> first offer latency: ${JSON.stringify(readyToFirstOffer)}`);
+  console.log(`Max active orders per rider (this run): ${maxActiveOrdersPerRider} (capacity: ${cfg.riderCapacity})`);
+  console.log(`Ignored offers (forced timeouts, this run): ${ignoredOffers.size}`);
+  console.log(`Accepted offers recorded (this run): ${acceptedOrdersByOffer.size}`);
   if (dbSummary) {
-    console.log('\n=== Database Summary ===');
+    console.log('\n=== Scoped Database Checks ===');
     console.log(JSON.stringify(dbSummary, null, 2));
   }
 

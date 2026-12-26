@@ -70,6 +70,7 @@ function createRateLimiter({
     const key = `${keyPrefix}${clientKey}:${windowBucket}`;
 
     try {
+      const tRedis = performance.now();
       const count = Number(await redis.incr(key));
       if (!Number.isFinite(count)) {
         throw new Error(`Invalid rate-limit counter value: ${count}`);
@@ -79,6 +80,7 @@ function createRateLimiter({
       if (count === 1 && typeof redis.pexpire === 'function') {
         await redis.pexpire(key, windowMs);
       }
+      req.addTiming?.('redisMs', performance.now() - tRedis);
 
       res.setHeader('X-RateLimit-Limit', String(bucketLimit));
       res.setHeader('X-RateLimit-Remaining', String(Math.max(bucketLimit - count, 0)));

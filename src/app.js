@@ -56,19 +56,21 @@ function createApp({
 
     try {
       if (checkPostgres) await checkPostgres();
+      details.push({ service: 'postgres', status: 'ok' });
     } catch (err) {
       checks.postgres = 'error';
-      details.push({ service: 'postgres', message: err.message });
+      details.push({ service: 'postgres', status: 'error', message: err.message });
     }
 
     try {
       if (checkRedis) await checkRedis();
+      details.push({ service: 'redis', status: 'ok' });
     } catch (err) {
       checks.redis = 'error';
-      details.push({ service: 'redis', message: err.message });
+      details.push({ service: 'redis', status: 'error', message: err.message });
     }
 
-    if (details.length > 0) {
+    if (checks.postgres !== 'ok' || checks.redis !== 'ok') {
       return sendError(res, 503, 'SERVICE_UNAVAILABLE', 'One or more dependencies are unavailable', details);
     }
 
