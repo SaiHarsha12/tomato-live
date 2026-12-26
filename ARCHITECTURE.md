@@ -8,12 +8,12 @@ This document describes only what is implemented in this repository.
 flowchart LR
   Clients["Clients\n(Customer / Restaurant / Rider / Admin)"] -->|"HTTP / JWT"| API["Express API\n(src/server.js, src/app.js)"]
   API -->|"pg.Pool (max: 10)"| PG["PostgreSQL\n(source of truth)"]
-  API -->|"ioredis\n(GEO, ZSET, pub/sub, rate limit)"| Redis["Redis"]
+  API -->|"ioredis\n(GEO, ZSET, pub/sub, rate limit)"| Redis["Redis\n(Render Key Value)"]
   API -->|"enqueue after COMMIT"| Queue["BullMQ Queue\n(order-dispatch)"]
   Queue --> Worker["Dispatch Worker\n(src/worker.js or RUN_WORKER_INLINE=true\nvia src/modules/dispatch/workerRunner.js)"]
   Worker --> PG
   Worker --> Redis
-  Redis -->|"pub/sub order:<id>:tracking"| API
+  Redis -->|"shared subscriber hub\norder:<id>:tracking"| API
   API -->|"SSE (text/event-stream)"| Clients
   PSP["Payment Webhook Sender"] -->|"POST /api/payments/webhook\n(raw bytes + X-Signature)"| API
   API -->|"optional fetch (AbortController timeout)"| LLM["OpenAI-compatible LLM API\n(template fallback on failure/unset)"]
@@ -56,11 +56,19 @@ All concurrency safety is enforced in PostgreSQL transactions, row locks, condit
 5. **Atomic accept:** `POST /api/riders/:id/offers/:offerId/accept` updates `offers` only when `status = 'pending' AND expires_at > NOW() AND rider_id = $2`, then sets `orders.rider_id` only when `rider_id IS NULL AND status = 'READY'`. Any failure rolls back and returns `409`.
 6. **Exact-once load release:** `expireOffer` flips `pending -> expired` and releases load only if a row changed. `DELIVERED`/`CANCELLED` transitions use `UPDATE orders ... WHERE id = $2 AND status = $3` and release load for `orders.rider_id` and any expired pending offers' `rider_id` in the same transaction.
 
-## Late Accept Behaviour
+- **Late accept behaviour:** Accept enforces `AND expires_at > NOW()` using the **PostgreSQL clock**, not app memory or job timing. Even if the delayed BullMQ `expire-offer` job has not run yet, an accept after `expires_at` updates `0` rows, rolls back, and returns `409 OFFER_UNAVAILABLE`.
 
-- Accept enforces `AND expires_at > NOW()` using the **PostgreSQL clock**, not app memory or job timing.
-- Even if the delayed BullMQ `expire-offer` job has not run yet, an accept after `expires_at` updates `0` rows, rolls back, and returns `409 OFFER_UNAVAILABLE`.
-- A periodic stranded-order sweeper (`sweepStrandedOrders` in `src/modules/dispatch/service.js`) expires overdue pending offers whose delayed job was lost and re-enqueues dispatch for any `READY` order with no rider and no live pending offer.
+## Restart Recovery (Stranded-Order Sweeper & SSE Resubscribe)
+
+Because ephemeral Redis instances (such as Render Key Value) can lose all keys and queued jobs on restart or maintenance:
+
+- **Periodic & startup sweeper (`startDispatchSweeper` / `sweepStrandedOrders` in `src/modules/dispatch/service.js`):** Runs immediately when the dispatch worker starts and every `30s` thereafter.
+  1. Finds pending offers whose `expires_at <= NOW()` (whose delayed BullMQ `expire-offer` job may have been lost), flips them to `expired`, releases the reserved `riders.load` exactly once, and re-enqueues dispatch.
+  2. Finds `READY` orders with `rider_id IS NULL` and no live pending offer, and re-enqueues `dispatch-order` jobs for them.
+- **No stale rider position backfill:** After a Redis wipe, riders are treated as offline until their next location ping rather than seeding potentially stale coordinates from PostgreSQL.
+- **Shared SSE subscriber resubscribe (`src/modules/tracking/pubsub.js`):** All connected `/api/orders/:id/track` SSE streams share a single Redis subscriber connection (`createSharedSubscriberHub`). On Redis `ready` after a reconnect, it automatically resubscribes to every active `order:<id>:tracking` channel.
+- **BullMQ job retention (`src/lib/queue.js`):** `dispatch-order` and `expire-offer` jobs set `removeOnComplete` and `removeOnFail` (`count: 100`, `age: 3600`) to bound Redis memory use.
+- **Startup resilience (`src/server.js`):** Background tasks retry with capped exponential backoff (`retryInBackground`) instead of crashing the process on transient database or Redis errors.
 
 ## How Location Writes Scale
 
@@ -111,4 +119,5 @@ All concurrency safety is enforced in PostgreSQL transactions, row locks, condit
 - Use a dedicated background worker service in production (with `RUN_WORKER_INLINE=false`) and separate read/write connection pools or PgBouncer at higher scale.
 - Replace fixed-window `INCR` + conditional `PEXPIRE` with an atomic Lua script or Redis `PEXPIRE NX` pipeline if strict zero-orphan guarantees are needed.
 - Store real food-ready preparation estimates per restaurant/item instead of fixed `15`/`10`/`0` defaults.
-- Rotate any credentials used during development/testing and run `scripts/simulate.js` against a live cloud deployment with `LLM_API_KEY` enabled to verify non-fallback LLM responses.
+- Rotate any credentials used during development/testing (especially if any key was temporarily pasted into `.env.example`) and verify `LLM_API_KEY` is configured on Render.
+- Run `scripts/live-extra-check.js` and `scripts/live-restart-check.js` against the live Render deployment to verify per-user `429`, 65s offline cutoff, and Redis restart recovery end to end.

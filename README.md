@@ -2,7 +2,9 @@
 
 Order dispatch and live tracking backend built with Node.js, Express, PostgreSQL, Redis, BullMQ, and Server-Sent Events (SSE).
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for system diagrams, data model constraints, concurrency/lock design, idempotency, webhook verification, ETA formula, and trade-offs. See [DEPLOYMENT.md](DEPLOYMENT.md) for Render + Neon + Redis Cloud deployment instructions.
+**Live deployment:** https://tomato-live-63vs.onrender.com (Swagger UI: https://tomato-live-63vs.onrender.com/docs, Health: https://tomato-live-63vs.onrender.com/health)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for system diagrams, data model constraints, concurrency/lock design, idempotency, webhook verification, ETA formula, restart recovery, and trade-offs. See [DEPLOYMENT.md](DEPLOYMENT.md) for Render + Neon + Redis deployment instructions.
 
 ## Setup
 
@@ -29,9 +31,11 @@ npm test
 
 Run scripts:
 ```powershell
-node scripts/live-check.js https://your-app.onrender.com
+node scripts/live-check.js https://tomato-live-63vs.onrender.com
+node scripts/live-extra-check.js https://tomato-live-63vs.onrender.com
+node scripts/live-restart-check.js https://tomato-live-63vs.onrender.com
 $env:PAYMENT_WEBHOOK_SECRET="whsec_aiopen_r2_test"
-node scripts/simulate.js https://your-app.onrender.com --burst
+node scripts/simulate.js https://tomato-live-63vs.onrender.com --burst
 ```
 
 Operational endpoints:
@@ -70,7 +74,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3001/api/eval/actors" `
 ## Live Tracking SSE (`GET /api/orders/:id/track`)
 
 - **Auth:** Bearer JWT for the owning customer or admin (`401` / `403`).
-- **Channel:** Redis pub/sub `order:<orderId>:tracking` (dedicated subscriber cleaned up on disconnect).
+- **Channel:** Redis pub/sub `order:<orderId>:tracking` via a shared single-connection subscriber hub (`src/modules/tracking/pubsub.js`) that cleans up listeners on disconnect and automatically resubscribes after Redis reconnect.
 - **Heartbeat:** `: heartbeat\n\n` every `25s`.
 
 | Event | When sent | Payload |
@@ -92,14 +96,14 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3001/api/eval/actors" `
 | **M4** | Nearest-rider offers, 30s expiry, no double assignment, capacity | **done** | BullMQ worker (`workerRunner.js`), adaptive `COUNT 20→100→500` widening, `orders→riders→offers` lock order, `GET /api/riders/:id/offers`, `POST .../accept`, stranded-order sweeper. |
 | **M5** | Live tracking SSE with updating ETA | **done** | `GET /api/orders/:id/track`, Redis pub/sub, snapshot + updates + heartbeats, haversine × `1.3` at `20 km/h`. Verified live on Render (`etas=65->23`). |
 | **M6** | Signed webhook, replay safe, accept only after paid | **done** | Raw-byte HMAC-SHA256 `X-Signature`, `timingSafeEqual`, ±5 min window, unique `event_id`, amount check, cancelled order never revived. |
-| **M7** | Grounded AI support & delay classification | **partial** | Scoped tools (`get_order`, `get_order_events`, `get_delivery_eta`), deterministic 6-reason classifier, ops log, admin counts endpoint, and fallback template are **done** and verified; live LLM API call with a real `LLM_API_KEY` is **unverified**. |
+| **M7** | Grounded AI support & delay classification | **done** | Scoped tools (`get_order`, `get_order_events`, `get_delivery_eta`), deterministic 6-reason classifier, ops log, admin counts endpoint, and fallback template are **done**. Verified locally against live Google Gemini (`gemini-3.5-flash-lite`) returning `source: "llm"` with all 3 tools called; Render env vars are **unverified** unless set on Render. |
 | **G1** | *(Exact label unverified — `docs/BRIEF.md` missing)* | **unverified** | Cannot verify without `docs/BRIEF.md`. |
 | **G2** | *(Exact label unverified — `docs/BRIEF.md` missing)* | **unverified** | Cannot verify without `docs/BRIEF.md`. |
 | **Bonus: Eval hook** | `POST /api/eval/actors` (`ENABLE_EVAL=true`) | **done** | Batched `UNNEST` inserts + single `GEOADD`, returns `404` when disabled. |
-| **Bonus: Rate limiting** | Redis-backed rate limiter | **done** | Keyed by JWT `sub` (`600/min`), IP limit for unauthenticated, exempts `/health`, `/api/eval/actors`, `/api/payments/webhook`. |
-| **Bonus: Simulator & live checks** | `scripts/simulate.js`, `scripts/live-check.js` | **done** | Local 300-order burst passed (`300/300` delivered, `0` failures); Render live-check passed `29/29`. |
+| **Bonus: Rate limiting** | Redis-backed rate limiter | **done** | Keyed by JWT `sub` (`600/min`), IP limit (`2000/min`) for unauthenticated, exempts `/health`, `/api/eval/actors`, `/api/payments/webhook`. Live `429` script (`scripts/live-extra-check.js`) added; live run against Render **unverified**. |
+| **Bonus: Simulator & live checks** | `scripts/simulate.js`, `scripts/live-check.js`, `scripts/live-extra-check.js`, `scripts/live-restart-check.js` | **done** | `test` suite `50/50` pass (`0` fail, `0` skipped) with Docker Postgres + Redis. `live-extra-check.js` and `live-restart-check.js` not yet executed against Render in this repo. |
 | **Bonus: Integration tests** | `test/dispatch.integration.test.js`, `test/rateLimit.integration.test.js` | **done** | Verified against live Postgres + Redis (dispatch races + 25-full-riders widening + real `429`). |
-| **Bonus: OpenAPI docs** | Swagger UI at `/docs` | **done** | 14 endpoints documented in `src/docs/openapi.js`. |
+| **Bonus: OpenAPI docs** | Swagger UI at `/docs` | **done** | OpenAPI 3.0 spec in `src/docs/openapi.js` served at `/docs` and `/docs.json`. |
 
 ## AI Usage Log
 
