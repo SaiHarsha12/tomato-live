@@ -34,9 +34,12 @@ const envSchema = z.object({
   ETA_ROAD_FACTOR: z.coerce.number().positive().default(1.3),
   ETA_SPEED_KMH: z.coerce.number().positive().default(20),
   LLM_API_KEY: z.string().optional(),
-  LLM_API_URL: z.string().url().default('https://api.openai.com/v1/chat/completions'),
-  LLM_MODEL: z.string().min(1).default('gpt-4o-mini'),
-  LLM_TIMEOUT_MS: z.coerce.number().int().min(500).max(30_000).default(5000),
+  LLM_API_URL: z
+    .string()
+    .url()
+    .default('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'),
+  LLM_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(15_000),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(600),
   RATE_LIMIT_IP_MAX: z.coerce.number().int().min(1).default(2000),

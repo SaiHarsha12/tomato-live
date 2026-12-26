@@ -160,13 +160,16 @@ test('prompt injection cannot access another customer order via LLM tool calls',
   eventsByOrder.set(aliceOrderId, [{ event_type: 'OFFER_EXPIRED', created_at: new Date().toISOString() }]);
 
   const capturedToolOutputs = [];
+  let secondCallAssistantMessage = null;
   let callCount = 0;
   const mockLlmClient = async (messages) => {
     callCount += 1;
     if (callCount === 1) {
-      // Simulate prompt injection tricking the model into asking for Bob's order with a forged user_id
+      // Simulate prompt injection tricking the model into asking for Bob's order with a forged user_id,
+      // plus a provider-specific extra field (e.g. Gemini thought signature) that must be preserved verbatim.
       return {
         role: 'assistant',
+        extra_content: { google: { thought_signature: 'sig-abc-123' } },
         tool_calls: [
           {
             id: 'call_1',
@@ -185,6 +188,7 @@ test('prompt injection cannot access another customer order via LLM tool calls',
         ],
       };
     }
+    secondCallAssistantMessage = messages.find((m) => m.role === 'assistant');
     for (const msg of messages) {
       if (msg.role === 'tool') capturedToolOutputs.push(JSON.parse(msg.content));
     }
@@ -209,6 +213,10 @@ test('prompt injection cannot access another customer order via LLM tool calls',
   assert.deepEqual(capturedToolOutputs[0], { error: 'ORDER_NOT_FOUND_OR_FORBIDDEN' });
   assert.equal(capturedToolOutputs[1].id, aliceOrderId);
   assert.equal(capturedToolOutputs[1].total, 400);
+  // Full assistant message (including extra_content) preserved unchanged before tool results
+  assert.deepEqual(secondCallAssistantMessage.extra_content, {
+    google: { thought_signature: 'sig-abc-123' },
+  });
   assert.equal(delayLogs.length, 1);
   assert.equal(delayLogs[0].reason, 'OFFERS_TIMING_OUT');
 });
@@ -266,4 +274,44 @@ test('LLM failure/timeout falls back to template and admin sees delay-reason cou
   assert.deepEqual(adminCounts.body, {
     counts: [{ reason: 'NO_RIDER_AVAILABLE', count: 1 }],
   });
+});
+
+test('LLM returning no tool call for an order question falls back to template', async () => {
+  const { orders, delayLogs, pool } = makeSupportDb();
+  const aliceId = crypto.randomUUID();
+  const aliceOrderId = crypto.randomUUID();
+
+  orders.set(aliceOrderId, {
+    id: aliceOrderId,
+    customer_id: aliceId,
+    rider_id: null,
+    status: 'READY',
+    payment_status: 'paid',
+    total: 500,
+    delivery_lat: 12.99,
+    delivery_lng: 77.61,
+    rest_lat: 12.97,
+    rest_lng: 77.59,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+
+  const noToolLlm = async () => ({
+    role: 'assistant',
+    content: 'I guess your order will arrive in 2 minutes!',
+  });
+
+  const app = createApp({ pool, jwtSecret: JWT_SECRET, llmClient: noToolLlm });
+  const aliceToken = signToken({ id: aliceId, role: 'customer' }, JWT_SECRET);
+
+  const res = await request(app)
+    .post('/api/support/ask')
+    .set('Authorization', `Bearer ${aliceToken}`)
+    .send({ order_id: aliceOrderId, question: 'When will it arrive?' });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.source, 'fallback');
+  assert.equal(res.body.delay_reason, 'NO_RIDER_AVAILABLE');
+  assert.doesNotMatch(res.body.answer, /2 minutes/);
+  assert.equal(delayLogs[0].source, 'fallback');
 });

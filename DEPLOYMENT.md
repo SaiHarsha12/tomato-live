@@ -43,9 +43,9 @@ Recommended free-tier stack: **Render Web Service** (Node) + **Neon PostgreSQL**
 | `ADMIN_PASSWORD` | Strong 8+ char password | Optional |
 | `ADMIN_NAME` | `Tomato Admin` | Optional |
 | `LLM_API_KEY` | Provider key *(leave blank to use deterministic template fallback)* | Optional |
-| `LLM_API_URL` | `https://api.openai.com/v1/chat/completions` | Optional |
-| `LLM_MODEL` | `gpt-4o-mini` | Optional |
-| `LLM_TIMEOUT_MS` | `5000` | Optional |
+| `LLM_API_URL` | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | Optional |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Optional |
+| `LLM_TIMEOUT_MS` | `15000` | Optional |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | No |
 | `RATE_LIMIT_MAX` | `2000` | No |
 

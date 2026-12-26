@@ -69,10 +69,12 @@ function createSupportRouter({
     (llmConfig.apiKey
       ? (messages) =>
           callOpenAiCompatible({
-            apiUrl: llmConfig.apiUrl || 'https://api.openai.com/v1/chat/completions',
+            apiUrl:
+              llmConfig.apiUrl ||
+              'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
             apiKey: llmConfig.apiKey,
-            model: llmConfig.model || 'gpt-4o-mini',
-            timeoutMs: llmConfig.timeoutMs || 5000,
+            model: llmConfig.model || 'gemini-3.5-flash-lite',
+            timeoutMs: llmConfig.timeoutMs || 15_000,
             messages,
           })
       : null);
@@ -103,10 +105,11 @@ function createSupportRouter({
 
       let answer = null;
       let source = 'fallback';
+      const toolsCalled = [];
 
       if (callLlm) {
         try {
-          const timeoutMs = llmConfig.timeoutMs || 5000;
+          const timeoutMs = llmConfig.timeoutMs || 15_000;
           const messages = [
             { role: 'system', content: SYSTEM_PROMPT },
             {
@@ -123,9 +126,14 @@ function createSupportRouter({
             }),
           ]);
 
+          // Require at least one tool call so the model never answers an order question from guesswork.
           if (Array.isArray(first.tool_calls) && first.tool_calls.length > 0) {
+            // Append the full assistant message verbatim (preserving tool_calls and any provider
+            // extra fields such as Gemini thought signatures) before pushing tool results.
             messages.push(first);
             for (const call of first.tool_calls) {
+              const toolName = call.function?.name;
+              toolsCalled.push(toolName || 'unknown');
               let args = {};
               try {
                 args =
@@ -135,7 +143,7 @@ function createSupportRouter({
               } catch (_err) {
                 args = {};
               }
-              const result = await tools.executeTool(call.function?.name, args);
+              const result = await tools.executeTool(toolName, args);
               messages.push({
                 role: 'tool',
                 tool_call_id: call.id || 'tool-call',
@@ -154,9 +162,6 @@ function createSupportRouter({
               answer = second.content.trim();
               source = 'llm';
             }
-          } else if (typeof first.content === 'string' && first.content.trim()) {
-            answer = first.content.trim();
-            source = 'llm';
           }
         } catch (_err) {
           // Graceful fallback to deterministic template below on any LLM error or timeout.
@@ -169,6 +174,18 @@ function createSupportRouter({
         answer = buildFallbackAnswer({ order, delayReason, eta });
         source = 'fallback';
       }
+
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          component: 'support',
+          requestId: req.requestId,
+          orderId: order.id,
+          source,
+          delayReason,
+          toolsCalled,
+        }),
+      );
 
       await pool.query(
         `INSERT INTO support_delay_logs (order_id, customer_id, reason, question, source)
